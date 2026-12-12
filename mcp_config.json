@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "veil-atlas": {
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "exec \"$PLUGIN_ROOT/bin/veil-atlas-mcp\""
+      ]
+    }
+  }
+}

@@ -1,0 +1,25 @@
+[[invariant]]
+id = "empty_data_frame_guard"
+severity = "critical"
+paths = ["rust/src/wire.rs"]
+symbols = ["process_frame"]
+verify_cmd = "cargo test"
+rule = "Reject empty OP_DATA frames before buffer allocation."
+why = "Prevents zero-length frame amplification and downstream parser edge cases."
+
+[[static_check]]
+id = "no_unsafe_in_wire"
+type = "forbidden_regex"
+severity = "error"
+skip_comments = true
+paths = ["rust/src/wire.rs"]
+pattern = '\bunsafe\b'
+message = "Avoid '{match}' inside wire framing parser."
+
+[[static_check]]
+id = "slot_constant_present"
+type = "required_all"
+severity = "error"
+paths = ["c/slot_table.h"]
+must_contain = ["MAX_SLOTS"]
+message = "c/slot_table.h must define MAX_SLOTS."

@@ -1,0 +1,53 @@
+[project]
+name = "veil-atlas"
+version = "0.2.0"
+description = "Universal polyglot codebase hypergraph, Tree-sitter AST symbol reader, cross-language drift guard, and JIT invariant MCP server"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Co4an" }]
+keywords = ["mcp", "tree-sitter", "code-graph", "polyglot", "ai-agents", "static-analysis", "ast"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Code Generators",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+  "tree-sitter>=0.23",
+  "tree-sitter-rust>=0.24",
+  "tree-sitter-java>=0.23",
+  "tree-sitter-c>=0.24",
+  "tree-sitter-swift>=0.7",
+  "tree-sitter-bash>=0.25",
+]
+
+[project.optional-dependencies]
+all-langs = [
+  "tree-sitter-go>=0.23",
+  "tree-sitter-javascript>=0.23",
+  "tree-sitter-typescript>=0.23",
+  "tree-sitter-cpp>=0.23",
+]
+
+[project.urls]
+Homepage = "https://github.com/Co4an/veil-atlas"
+Repository = "https://github.com/Co4an/veil-atlas"
+Issues = "https://github.com/Co4an/veil-atlas/issues"
+
+[project.scripts]
+veil-atlas = "veil_atlas.cli:main"
+veil-atlas-mcp = "veil_atlas.mcp_server:serve_stdio"
+veil-atlas-hook = "veil_atlas.hooks:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["veil_atlas*"]

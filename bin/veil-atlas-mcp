@@ -1,0 +1,15 @@
+#!/usr/bin/env sh
+set -eu
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+ATLAS_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+PY="$ATLAS_DIR/.venv/bin/python"
+if [ ! -x "$PY" ]; then
+  PY="$(command -v python3)"
+fi
+export PYTHONPATH="$ATLAS_DIR${PYTHONPATH:+:$PYTHONPATH}"
+if [ -z "${ATLAS_ROOT:-}" ] && [ -z "${VEIL_ATLAS_ROOT:-}" ]; then
+  if [ -f "$ATLAS_DIR/../../.atlas/config.toml" ] || [ -f "$ATLAS_DIR/../../.gitmodules" ] || [ -f "$ATLAS_DIR/../../Cargo.toml" ]; then
+    export ATLAS_ROOT="$(CDPATH= cd -- "$ATLAS_DIR/../.." && pwd)"
+  fi
+fi
+exec "$PY" -m veil_atlas.mcp_server

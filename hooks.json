@@ -1,0 +1,22 @@
+{
+  "veil-atlas-jit": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$PLUGIN_ROOT/bin/veil-atlas-hook\" post-edit",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "command": "\"$PLUGIN_ROOT/bin/veil-atlas-hook\" pre-invoke",
+        "timeout": 5
+      }
+    ]
+  }
+}

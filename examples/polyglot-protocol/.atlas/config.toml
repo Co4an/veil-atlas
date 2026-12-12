@@ -1,0 +1,180 @@
+[project]
+name = "EchoRPC"
+cache_dir = ".cache/veil-atlas"
+invariants_file = ".atlas/invariants.toml"
+tag_prefixes = ["atlas"]
+spec_docs = ["docs/SPEC.md"]
+
+[[subsystem]]
+name = "rust-core"
+prefix = "rust/"
+
+[[subsystem]]
+name = "java-client"
+prefix = "java/"
+
+[[subsystem]]
+name = "c-ffi"
+prefix = "c/"
+
+[[subsystem]]
+name = "python-sdk"
+prefix = "python/"
+
+[[subsystem]]
+name = "ts-telemetry"
+prefix = "ts/"
+
+[[subsystem]]
+name = "docs"
+prefix = "docs/"
+
+# Wire opcode definitions + references
+[[anchor_rule]]
+id = "opcode_def_rust"
+kind = "opcode"
+paths = ["rust/src/wire.rs"]
+pattern = '\bpub\s+const\s+(OP_[A-Z0-9_]+)\s*:\s*u8\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*;'
+name_group = 1
+value_group = 2
+value_prefix = "def:"
+lowercase_value = true
+exclusive = true
+
+[[anchor_rule]]
+id = "opcode_def_java"
+kind = "opcode"
+paths = ["java/WireProto.java"]
+pattern = '\bpublic\s+static\s+final\s+byte\s+(OP_[A-Z0-9_]+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*;'
+name_group = 1
+value_group = 2
+value_prefix = "def:"
+lowercase_value = true
+exclusive = true
+
+[[anchor_rule]]
+id = "opcode_ref"
+kind = "opcode"
+paths = ["**"]
+pattern = '\b(OP_[A-Z0-9_]+)\b'
+name_group = 1
+min_name_len = 4
+static_value = "ref"
+
+# FFI slot geometry
+[[anchor_rule]]
+id = "ffi_rust"
+kind = "ffi"
+paths = ["rust/src/wire.rs"]
+pattern = '\bconst\s+(MAX_SLOTS)\s*:\s*\w+\s*=\s*(\d+)\s*;'
+name_group = 1
+value_group = 2
+
+[[anchor_rule]]
+id = "ffi_c"
+kind = "ffi"
+paths = ["c/slot_table.h"]
+pattern = '^\s*#define\s+(MAX_SLOTS)\s+(\d+)\b'
+name_group = 1
+value_group = 2
+
+# URI parameters
+[[anchor_rule]]
+id = "param_rust"
+kind = "param"
+paths = ["rust/src/wire.rs"]
+pattern = '"([a-z0-9_]+)"\s*=>\s*Some'
+name_group = 1
+static_value = "parse"
+
+[[anchor_rule]]
+id = "param_python"
+kind = "param"
+paths = ["python/sdk.py"]
+pattern = 'key\s*==\s*"([a-z0-9_]+)"'
+name_group = 1
+static_value = "parse"
+
+# Telemetry events
+[[anchor_rule]]
+id = "event_emit_python"
+kind = "event"
+paths = ["python/sdk.py"]
+pattern = 'emit_event\("([a-z0-9_]+)"'
+name_group = 1
+static_value = "emit"
+
+[[anchor_rule]]
+id = "event_parse_ts"
+kind = "event"
+paths = ["ts/telemetry.ts"]
+pattern = 'case\s+"([a-z0-9_]+)"'
+name_group = 1
+static_value = "parse"
+
+# Cross-language parity checks
+[[drift_check]]
+id = "opcodes"
+type = "value_equality"
+kind = "opcode"
+value_prefix = "def:"
+parse_int = true
+group_by = "name"
+ok_message = "opcodes: all {count} OP_* constants match between Rust and Java"
+sides = [
+  { name = "Rust wire.rs", path_glob = "rust/**" },
+  { name = "Java WireProto.java", path_glob = "java/**" },
+]
+
+[[drift_check]]
+id = "ffi"
+type = "value_equality"
+kind = "ffi"
+parse_int = true
+group_by = "anchor_id"
+min_sides = 2
+ok_message = "ffi: slot geometry matches between Rust and C ({count} anchors)"
+sides = [
+  { name = "Rust", path_glob = "rust/**" },
+  { name = "C", path_glob = "c/**" },
+]
+
+[[drift_check]]
+id = "params"
+type = "set_parity"
+kind = "param"
+value_filter = ["parse"]
+ok_message = "params: all {count} URI parameters match between Rust and Python"
+sides = [
+  { name = "rust", path_glob = "rust/**" },
+  { name = "python", path_glob = "python/**" },
+]
+
+[[drift_check]]
+id = "events"
+type = "subset"
+kind = "event"
+severity = "error"
+source_values = ["emit"]
+target_values = ["parse"]
+source_label = "python/sdk.py"
+target_label = "ts/telemetry.ts"
+ok_message = "events: all {count} emitted events are parsed in TypeScript"
+
+[verify]
+always_drift = true
+drift_reason = "EchoRPC cross-language contract check"
+
+[[verify_rule]]
+id = "rust"
+match = ["rust/**"]
+command = ["cargo", "test"]
+reason = "Rust core changed"
+priority = 10
+
+[[verify_rule]]
+id = "python"
+match = ["python/**"]
+command = ["pytest", "-q"]
+reason = "Python SDK changed"
+priority = 20
