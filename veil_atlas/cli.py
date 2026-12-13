@@ -171,6 +171,33 @@ def format_drift(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_refs(data: dict[str, Any]) -> str:
+    lines = [f"=== Refs: {data['target']} ==="]
+    if data.get("definitions"):
+        lines.append("Definitions:")
+        for d in data["definitions"]:
+            lines.append(
+                f"  [{d['subsystem']}] {d['file_path']}:{d['start_line']}-{d['end_line']} ({d['kind']} {d['qualified_name']})"
+            )
+    if data.get("calls"):
+        lines.append("Calls:")
+        for c in data["calls"]:
+            lines.append(f"  [{c['subsystem']}] {c['file_path']}:{c['line']} {c['caller']} -> {c['callee']}")
+    if data.get("anchors"):
+        lines.append("Anchors:")
+        for a in data["anchors"]:
+            sym = f" in {a['symbol']}" if a.get("symbol") else ""
+            lines.append(f"  [{a['subsystem']}] {a['anchor_id']} @ {a['file_path']}:{a['line']}{sym}")
+    if data.get("literal_refs"):
+        lines.append("Literal References:")
+        for r in data["literal_refs"]:
+            sym = f" ({r['symbol']})" if r.get("symbol") else ""
+            lines.append(f"  [{r['subsystem']}] {r['file_path']}:{r['line']}{sym}  {r['snippet']}")
+    if len(lines) == 1:
+        lines.append("  (no references found)")
+    return "\n".join(lines)
+
+
 def format_verify(data: dict[str, Any]) -> str:
     lines = [f"=== Smart Verify: {data['status']} ==="]
     lines.append(f"Changed files ({len(data['changed_files'])}): " + (", ".join(data["changed_files"][:20]) or "none"))
@@ -211,12 +238,19 @@ def main(argv: list[str] | None = None) -> int:
     p_out.add_argument("-q", "--query", default=None, help="Filter symbols by substring tokens")
     p_out.add_argument("--full", action="store_true", help="Include full signatures (non-compact)")
 
-    p_read = sub.add_parser("read", help="Read a single symbol body with JIT invariants")
+    p_read = sub.add_parser("read", help="Read a single symbol body or bounded line range with JIT invariants")
     p_read.add_argument("path")
-    p_read.add_argument("symbol")
+    p_read.add_argument("symbol", nargs="?", default="", help="Symbol name, qualified name, symbol@line, or start:end")
+    p_read.add_argument("--lines", default="", help="Bounded line range (e.g. 10:90, max 200 lines)")
+    p_read.add_argument("--grep", default=None, help="Filter lines matching regex/substring (+2 context)")
     p_read.add_argument("--no-invariants", action="store_true")
     p_read.add_argument("--offset", type=int, default=0, help="Line offset within symbol (0-based)")
     p_read.add_argument("--max-lines", type=int, default=250, help="Max lines per page (0 = unlimited)")
+    p_read.add_argument("--max-bytes", type=int, default=12000, help="Max UTF-8 bytes per page (0 = unlimited)")
+
+    p_refs = sub.add_parser("refs", help="Find definitions, call sites, anchors, and literal references for a symbol")
+    p_refs.add_argument("target")
+    p_refs.add_argument("--limit", type=int, default=40)
 
     p_blast = sub.add_parser("blast", help="Show cross-language blast radius for file/symbol/anchor")
     p_blast.add_argument("target")
@@ -301,15 +335,25 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else format_outline(res))
             return 1 if "error" in res else 0
         if args.cmd == "read":
+            sym_arg = (args.lines or args.symbol or "").strip()
+            if not sym_arg:
+                print("ERROR: provide a symbol name or --lines START:END", file=__import__("sys").stderr)
+                return 2
             res = idx.read_symbol(
                 args.path,
-                args.symbol,
+                sym_arg,
                 include_invariants=not args.no_invariants,
                 offset=args.offset,
                 max_lines=args.max_lines,
+                grep=args.grep,
+                max_bytes=args.max_bytes,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else format_read(res))
             return 1 if "error" in res else 0
+        if args.cmd == "refs":
+            res = idx.find_refs(args.target, limit=args.limit)
+            print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else format_refs(res))
+            return 0
         if args.cmd == "blast":
             res = idx.blast_radius(args.target)
             print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else format_blast(res))

@@ -242,15 +242,19 @@ def run_drift_check(index: AtlasIndex, category: str = "all") -> dict[str, Any]:
     if cat in ("all", "invariants"):
         matched_any = True
         findings = run_static_invariant_checks(index.repo_root, config=index.config)
-        if findings:
-            for f in findings:
-                msg = f"invariants ({f.invariant_id}) {f.file_path}:{f.line}: {f.message}"
-                if f.severity == "error":
-                    errors.append(msg)
-                else:
-                    warnings.append(msg)
-        elif static_checks:
-            ok.append(f"invariants: static checks passed ({len(static_checks)} rules)")
+        err_count = 0
+        warn_count = 0
+        for f in findings:
+            msg = f"invariants ({f.invariant_id}) {f.file_path}:{f.line}: {f.message}"
+            if f.severity == "error":
+                errors.append(msg)
+                err_count += 1
+            else:
+                warnings.append(msg)
+                warn_count += 1
+        if static_checks and err_count == 0:
+            suffix = f" ({warn_count} warnings)" if warn_count else ""
+            ok.append(f"invariants: all {len(static_checks)} static security checks passed{suffix}")
 
     if not checks and not static_checks and not errors and not warnings:
         ok.append("no drift rules configured; add [[drift_check]] in .atlas/config.toml to enable cross-language parity checks")

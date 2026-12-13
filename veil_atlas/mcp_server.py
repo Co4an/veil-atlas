@@ -75,15 +75,17 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "atlas_read",
-        "description": "Read a single symbol body (function, method, struct, markdown section) with line numbers and JIT-injected invariants / @atlas:why notes.",
+        "description": "Read a single symbol body or bounded line range (e.g. '10:90') with line numbers and JIT-injected invariants / @atlas:why notes.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Repo-relative or absolute path to file"},
-                "symbol": {"type": "string", "description": "Symbol name, qualified name (e.g. Struct::method), or symbol@start_line for overloaded methods"},
+                "symbol": {"type": "string", "description": "Symbol name, qualified name (e.g. Struct::method), symbol@start_line, or line range 'start:end'"},
                 "include_invariants": {"type": "boolean", "description": "Include JIT invariants and notes", "default": True},
                 "offset": {"type": "integer", "description": "0-based line offset within the symbol body for pagination", "default": 0},
                 "max_lines": {"type": "integer", "description": "Maximum lines to return per call (default 250; 0 for unlimited)", "default": 250},
+                "grep": {"type": "string", "description": "Optional regex/substring filter within the symbol/range (+2 lines context)", "default": ""},
+                "max_bytes": {"type": "integer", "description": "Maximum UTF-8 bytes per page (default 12000; 0 for unlimited)", "default": 12000},
             },
             "required": ["path", "symbol"],
         },
@@ -156,8 +158,18 @@ def _call_tool(name: str, args: dict[str, Any]) -> tuple[str, bool]:
         inc = bool(args.get("include_invariants", True))
         offset = int(args.get("offset", 0))
         max_lines = int(args.get("max_lines", 250))
+        grep = str(args.get("grep", "") or "") or None
+        max_bytes = int(args.get("max_bytes", 12000))
         idx = _get_index(repo_root)
-        res = idx.read_symbol(path, sym, include_invariants=inc, offset=offset, max_lines=max_lines)
+        res = idx.read_symbol(
+            path,
+            sym,
+            include_invariants=inc,
+            offset=offset,
+            max_lines=max_lines,
+            grep=grep,
+            max_bytes=max_bytes,
+        )
         return format_read(res), "error" in res
 
     if name == "atlas_blast_radius":

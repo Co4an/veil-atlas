@@ -299,6 +299,155 @@ priority = 20
             self.assertEqual(set(sc["created"]), {".atlas/config.toml", ".atlas/invariants.toml"})
             self.assertIn("python", sc["detected_languages"])
 
+    def test_v2_macro_calls_c_globals_bash_blocks_read_features_and_invariants(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".atlas").mkdir()
+            (root / ".atlas" / "config.toml").write_text(
+                '[project]\nname = "v2test"\n', encoding="utf-8"
+            )
+            (root / ".atlas" / "invariants.toml").write_text(
+                r"""
+[[static_check]]
+id = "c_attr_required"
+type = "required_all"
+severity = "error"
+paths = ["src/*.c"]
+in_symbol = "JNI_OnLoad"
+must_contain = ["NO_STACK_PROT"]
+
+[[static_check]]
+id = "no_raw_in_prod"
+type = "forbidden_unless_contains"
+severity = "error"
+paths = ["src/*.rs"]
+skip_test_blocks = true
+context_lines = 2
+pattern = 'unsafe_call\('
+must_contain = ["guarded"]
+""",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "main.rs").write_text(
+                """fn helper() {}
+
+async fn async_loop() {
+    tokio::select! {
+        _ = sig => {
+            handle.reload_auth(next);
+        }
+    }
+}
+
+fn guarded_use() {
+    // guarded
+    unsafe_call();
+}
+
+fn bad_use() {
+    unsafe_call();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok_in_test() {
+        unsafe_call();
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            (root / "src" / "jni.c").write_text(
+                """#define SLOT_MAX 32
+static unsigned int g_slots[SLOT_MAX];
+
+#if defined(__ELF__)
+NO_STACK_PROT
+#endif
+int JNI_OnLoad(void *vm) {
+    return 1;
+}
+""",
+                encoding="utf-8",
+            )
+            (root / "src" / "deploy.sh").write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env bash",
+                        "echo \"[1/2] Step one\"",
+                        "python3 - <<'PY'",
+                        "print('ok')",
+                        "PY",
+                        "echo \"[2/2] Step two\"",
+                    ]
+                    + [f"# pad {i}" for i in range(80)]
+                ),
+                encoding="utf-8",
+            )
+
+            with AtlasIndex(root) as idx:
+                idx.ensure_fresh()
+                # Macro call extraction + find_refs
+                refs = idx.find_refs("reload_auth")
+                self.assertTrue(any(c["caller"] == "async_loop" for c in refs["calls"]))
+
+                # C11 top-level globals + leading attribute inclusion
+                c_out = idx.get_outline("src/jni.c", include_consts=True)
+                c_names = {s["name"] for s in c_out["symbols"]}
+                self.assertIn("g_slots", c_names)
+
+                jni_read = idx.read_symbol("src/jni.c", "JNI_OnLoad")
+                self.assertIn("NO_STACK_PROT", jni_read["code"])
+
+                # Bash heredoc & section blocks
+                sh_out = idx.get_outline("src/deploy.sh")
+                sh_names = {s["name"] for s in sh_out["symbols"]}
+                self.assertTrue(any(n.startswith("heredoc:PY@") for n in sh_names))
+                self.assertTrue(any(n.startswith("section:") for n in sh_names))
+
+                # OR query in outline & map_repo
+                or_out = idx.get_outline("src/main.rs", query="helper|guarded_use")
+                self.assertEqual({s["name"] for s in or_out["symbols"]}, {"helper", "guarded_use"})
+                or_map = idx.search_map("helper|g_slots")
+                self.assertEqual(or_map["match_mode"], "or")
+                map_syms = {s["name"] for s in or_map["symbols"]}
+                self.assertTrue({"helper", "g_slots"}.issubset(map_syms))
+
+                # Line-range read + grep + max_bytes pagination
+                lr = idx.read_symbol("src/main.rs", "1:10")
+                self.assertEqual(lr["kind"], "lines")
+                self.assertIn("async_loop", lr["code"])
+
+                gr = idx.read_symbol("src/main.rs", "async_loop", grep="reload_auth")
+                self.assertIn("reload_auth", gr["code"])
+
+                wg = idx.read_symbol("src/deploy.sh", "*", grep="Step two")
+                self.assertEqual(wg["kind"], "file")
+                self.assertIn("Step two", wg["code"])
+
+                mb = idx.read_symbol("src/main.rs", "1:22", max_bytes=60)
+                self.assertTrue(mb["truncated"])
+                self.assertIsNotNone(mb["next_offset"])
+
+                # Static checks: in_symbol with leading attr, skip_test_blocks, forbidden_unless_contains
+                dr = run_drift_check(idx, category="invariants")
+                self.assertEqual(dr["status"], "FAIL")
+                self.assertTrue(any("no_raw_in_prod" in e and ":17:" in e for e in dr["errors"]))
+                self.assertFalse(any("c_attr_required" in e for e in dr["errors"]))
+                self.assertFalse(any(":13:" in e for e in dr["errors"]))
+                self.assertFalse(any(":24:" in e for e in dr["errors"]))
+
+                # After fixing the unguarded call, static invariants report explicit [OK] summary
+                (root / "src" / "main.rs").write_text(
+                    "fn helper() {}\n",
+                    encoding="utf-8",
+                )
+                dr_ok = run_drift_check(idx, category="invariants")
+                self.assertEqual(dr_ok["status"], "OK")
+                self.assertTrue(any(o.startswith("invariants:") for o in dr_ok["ok"]))
+
 
 if __name__ == "__main__":
     unittest.main()

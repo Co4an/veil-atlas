@@ -102,6 +102,29 @@ def _find_child_text(node, types: tuple[str, ...], data: bytes) -> Optional[str]
     return None
 
 
+_RUST_MACRO_CALL_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "if",
+        "while",
+        "for",
+        "match",
+        "loop",
+        "return",
+        "let",
+        "fn",
+        "async",
+        "move",
+        "else",
+        "Some",
+        "Ok",
+        "Err",
+        "Box",
+        "Arc",
+        "Vec",
+    }
+)
+
+
 def _extract_rust(tree, data: bytes, out: ParsedFile) -> None:
     def extract_calls(node, caller_qname: str) -> None:
         if node.type == "call_expression":
@@ -117,6 +140,22 @@ def _extract_rust(tree, data: bytes, out: ParsedFile) -> None:
                 callee = _node_text(name_node, data).strip()
                 if callee:
                     out.calls.append(CallRef(caller=caller_qname, callee=callee, line=node.start_point[0] + 1))
+        elif node.type == "macro_invocation":
+            tt = node.child_by_field_name("token_tree")
+            if tt is None:
+                for c in node.children:
+                    if c.type == "token_tree":
+                        tt = c
+                        break
+            if tt is not None:
+                tt_txt = _node_text(tt, data)
+                base_line = tt.start_point[0] + 1
+                for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", tt_txt):
+                    callee = m.group(1)
+                    if callee not in _RUST_MACRO_CALL_KEYWORDS:
+                        ln = base_line + tt_txt.count("\n", 0, m.start(1))
+                        out.calls.append(CallRef(caller=caller_qname, callee=callee, line=ln))
+            return
         for c in node.children:
             extract_calls(c, caller_qname)
 
@@ -255,6 +294,25 @@ def _extract_c(tree, data: bytes, out: ParsedFile) -> None:
                 return r
         return ""
 
+    def find_var_name(decl) -> str:
+        if decl is None:
+            return ""
+        if decl.type == "function_declarator":
+            return ""
+        if decl.type in ("identifier", "field_identifier"):
+            return _node_text(decl, data)
+        if decl.type == "init_declarator":
+            return find_var_name(decl.child_by_field_name("declarator"))
+        if decl.type in ("array_declarator", "pointer_declarator", "parenthesized_declarator"):
+            return find_var_name(decl.child_by_field_name("declarator"))
+        for c in decl.children:
+            if c.type == "function_declarator":
+                return ""
+            r = find_var_name(c)
+            if r:
+                return r
+        return ""
+
     def walk(node, scope: str = "") -> None:
         t = node.type
         if t == "preproc_include":
@@ -267,6 +325,15 @@ def _extract_c(tree, data: bytes, out: ParsedFile) -> None:
                 out.symbols.append(
                     SymbolDef(name, name, "macro", node.start_point[0] + 1, node.end_point[0] + 1, _first_line_sig(node, data))
                 )
+            return
+        if t == "declaration" and not scope:
+            for c in node.children:
+                if c.type in ("init_declarator", "array_declarator", "pointer_declarator", "identifier"):
+                    vname = find_var_name(c)
+                    if vname:
+                        out.symbols.append(
+                            SymbolDef(vname, vname, "const", node.start_point[0] + 1, node.end_point[0] + 1, _first_line_sig(node, data))
+                        )
             return
         if t in ("struct_specifier", "class_specifier"):
             name_node = node.child_by_field_name("name")
@@ -373,6 +440,44 @@ def _extract_bash(tree, data: bytes, out: ParsedFile) -> None:
             walk(c)
 
     walk(tree.root_node)
+
+    # Extract embedded heredoc blocks (e.g. python3 <<'PY') and major section headers
+    text = data.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    total = len(lines)
+    i = 0
+    while i < total:
+        line = lines[i]
+        m_hd = re.search(r"<<[-~]?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", line)
+        if m_hd:
+            tag = m_hd.group(1)
+            start_ln = i + 1
+            j = i + 1
+            while j < total and lines[j].strip() != tag:
+                j += 1
+            end_ln = (j + 1) if j < total else total
+            lbl = f"heredoc:{tag}@{start_ln}"
+            out.symbols.append(SymbolDef(lbl, lbl, "block", start_ln, end_ln, line.strip()[:140]))
+            i = j + 1
+            continue
+        i += 1
+
+    if total >= 80:
+        sec_starts: list[tuple[int, str, str]] = []
+        for idx, line in enumerate(lines, start=1):
+            m_echo = re.match(r'^\s*echo\s+"(\[[0-9]+/[0-9]+\][^"]*)"', line)
+            m_hdr = re.match(r"^\s*#\s*(?:===+|---+|\[[0-9]+/[0-9]+\])\s*(.+?)\s*(?:===+|---+)?\s*$", line)
+            if m_echo:
+                title = m_echo.group(1).strip()
+                sec_starts.append((idx, title, line.strip()[:140]))
+            elif m_hdr and len(m_hdr.group(1).strip()) >= 3:
+                title = m_hdr.group(1).strip()
+                sec_starts.append((idx, title, line.strip()[:140]))
+        for k, (st_ln, title, sig) in enumerate(sec_starts):
+            en_ln = (sec_starts[k + 1][0] - 1) if (k + 1 < len(sec_starts)) else total
+            slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", title).strip("_")[:48] or f"section_{st_ln}"
+            qname = f"section:{slug}@{st_ln}"
+            out.symbols.append(SymbolDef(qname, qname, "block", st_ln, max(st_ln, en_ln), sig))
 
 
 def _extract_go_ts(tree, data: bytes, out: ParsedFile) -> None:

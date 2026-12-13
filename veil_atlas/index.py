@@ -20,7 +20,7 @@ from .config import (
     load_config,
 )
 from .hypergraph import extract_anchors
-from .invariants import match_invariants
+from .invariants import expand_leading_attr_start, match_invariants
 from .parser import parse_file
 
 SCHEMA_SQL = """
@@ -395,7 +395,7 @@ class AtlasIndex:
                     per_file += 1
                     if len(hits) >= limit:
                         return hits
-                    if per_file >= 2:
+                    if per_file >= 10:
                         break
         return hits
 
@@ -430,33 +430,62 @@ class AtlasIndex:
                 "largest_files": god_files,
             }
 
-        tokens = list(dict.fromkeys(q.split()))
-        if len(tokens) <= 1:
-            match_mode = "exact"
-            files, symbols, anchors, docs = self._query_map_and(tokens, limit)
+        if "|" in q:
+            branches = [list(dict.fromkeys(b.strip().split())) for b in q.split("|") if b.strip()]
+            branches = [b for b in branches if b]
         else:
-            match_mode = "and"
-            files, symbols, anchors, docs = self._query_map_and(tokens, limit)
-            if not (files or symbols or anchors or docs):
-                match_mode = "or_fallback"
-                per_tok = max(3, (limit + len(tokens) - 1) // len(tokens))
-                f_b, s_b, a_b, d_b = [], [], [], []
-                for tok in tokens:
-                    f1, s1, a1, d1 = self._query_map_and([tok], per_tok)
-                    f_b.append(f1)
-                    s_b.append(s1)
-                    a_b.append(a1)
-                    d_b.append(d1)
-                files = self._interleave_dedup(f_b, lambda x: x["path"], limit)
-                symbols = self._interleave_dedup(
-                    s_b, lambda x: (x["file_path"], x["qualified_name"], x["start_line"]), limit
-                )
-                anchors = self._interleave_dedup(a_b, lambda x: (x["anchor_id"], x["name"]), limit)
-                docs = self._interleave_dedup(d_b, lambda x: (x["file_path"], x["start_line"]), limit)
+            branches = []
+
+        if len(branches) > 1:
+            match_mode = "or"
+            per_branch = max(3, (limit + len(branches) - 1) // len(branches))
+            f_b, s_b, a_b, d_b = [], [], [], []
+            for toks in branches:
+                f1, s1, a1, d1 = self._query_map_and(toks, per_branch)
+                f_b.append(f1)
+                s_b.append(s1)
+                a_b.append(a1)
+                d_b.append(d1)
+            files = self._interleave_dedup(f_b, lambda x: x["path"], limit)
+            symbols = self._interleave_dedup(
+                s_b, lambda x: (x["file_path"], x["qualified_name"], x["start_line"]), limit
+            )
+            anchors = self._interleave_dedup(a_b, lambda x: (x["anchor_id"], x["name"]), limit)
+            docs = self._interleave_dedup(d_b, lambda x: (x["file_path"], x["start_line"]), limit)
+            tokens = [t for b in branches for t in b]
+        else:
+            tokens = list(dict.fromkeys(q.split()))
+            if len(tokens) <= 1:
+                match_mode = "exact"
+                files, symbols, anchors, docs = self._query_map_and(tokens, limit)
+            else:
+                match_mode = "and"
+                files, symbols, anchors, docs = self._query_map_and(tokens, limit)
+                if not (files or symbols or anchors or docs):
+                    match_mode = "or_fallback"
+                    per_tok = max(3, (limit + len(tokens) - 1) // len(tokens))
+                    f_b, s_b, a_b, d_b = [], [], [], []
+                    for tok in tokens:
+                        f1, s1, a1, d1 = self._query_map_and([tok], per_tok)
+                        f_b.append(f1)
+                        s_b.append(s1)
+                        a_b.append(a1)
+                        d_b.append(d1)
+                    files = self._interleave_dedup(f_b, lambda x: x["path"], limit)
+                    symbols = self._interleave_dedup(
+                        s_b, lambda x: (x["file_path"], x["qualified_name"], x["start_line"]), limit
+                    )
+                    anchors = self._interleave_dedup(a_b, lambda x: (x["anchor_id"], x["name"]), limit)
+                    docs = self._interleave_dedup(d_b, lambda x: (x["file_path"], x["start_line"]), limit)
 
         text_hits: list[dict[str, Any]] = []
         if not (files or symbols or anchors or docs):
-            text_hits = self._literal_text_fallback(tokens, limit)
+            if len(branches) > 1:
+                per_branch = max(3, (limit + len(branches) - 1) // len(branches))
+                t_b = [self._literal_text_fallback(toks, per_branch) for toks in branches]
+                text_hits = self._interleave_dedup(t_b, lambda x: (x["file_path"], x["line"]), limit)
+            else:
+                text_hits = self._literal_text_fallback(tokens, limit)
             if text_hits:
                 match_mode = "text_fallback"
 
@@ -502,11 +531,18 @@ class AtlasIndex:
             kinds = {k.strip().lower() for k in kind_str.split(",") if k.strip()}
             syms = [s for s in all_syms if s["kind"].lower() in kinds]
         elif query_str:
-            q_tokens = [t.lower() for t in query_str.split() if t.strip()]
+            or_groups = [
+                [t.lower() for t in grp.split() if t.strip()]
+                for grp in query_str.split("|")
+            ]
+            or_groups = [g for g in or_groups if g]
             syms = [
                 s
                 for s in all_syms
-                if all(t in s["name"].lower() or t in s["qualified_name"].lower() for t in q_tokens)
+                if any(
+                    all(t in s["name"].lower() or t in s["qualified_name"].lower() for t in grp)
+                    for grp in or_groups
+                )
             ]
         elif not include_consts:
             non_consts = [s for s in all_syms if s["kind"] not in ("const", "macro")]
@@ -548,6 +584,8 @@ class AtlasIndex:
         include_invariants: bool = True,
         offset: int = 0,
         max_lines: int = 250,
+        grep: str | None = None,
+        max_bytes: int = 12000,
     ) -> dict[str, Any]:
         rel = self._norm_rel(path)
         self.ensure_fresh(rel)
@@ -555,72 +593,132 @@ class AtlasIndex:
         if not abs_p.is_file():
             return {"error": f"File not found: {rel}"}
 
-        raw_sym = symbol.strip()
-        hint_line: int | None = None
-        m_at = re.match(r"^(.+?)@(\d+)$", raw_sym)
-        if m_at:
-            sym_query = m_at.group(1).strip()
-            hint_line = int(m_at.group(2))
-        else:
-            sym_query = raw_sym
-
-        rows = self.conn.execute(
-            "SELECT * FROM symbols WHERE file_path = ? AND (qualified_name = ? OR name = ?) ORDER BY start_line",
-            (rel, sym_query, sym_query),
-        ).fetchall()
-        if not rows:
-            rows = self.conn.execute(
-                "SELECT * FROM symbols WHERE file_path = ? AND (qualified_name LIKE ? OR name LIKE ?) ORDER BY start_line",
-                (rel, f"%{sym_query}%", f"%{sym_query}%"),
-            ).fetchall()
-        if not rows:
-            return {"error": f"Symbol '{symbol}' not found in {rel}. Run atlas_outline first."}
-        if len(rows) > 1 and hint_line is not None:
-            at_start = [r for r in rows if r["start_line"] == hint_line]
-            if at_start:
-                rows = at_start
-            else:
-                spanning = [r for r in rows if r["start_line"] <= hint_line <= r["end_line"]]
-                if spanning:
-                    spanning.sort(key=lambda r: (r["end_line"] - r["start_line"], r["start_line"]))
-                    rows = [spanning[0]]
-        if len(rows) > 1:
-            exact = [r for r in rows if r["qualified_name"] == sym_query] if hint_line is None else []
-            if len(exact) == 1:
-                rows = exact
-            else:
-                return {
-                    "ambiguous": True,
-                    "matches": [
-                        {
-                            "qualified_name": r["qualified_name"],
-                            "kind": r["kind"],
-                            "start_line": r["start_line"],
-                            "lines": f"{r['start_line']}-{r['end_line']}",
-                            "signature": (r["signature"] or "")[:80],
-                        }
-                        for r in rows[:20]
-                    ],
-                }
-
-        target = rows[0]
         file_lines = abs_p.read_text("utf-8", errors="replace").splitlines()
-        start = max(1, target["start_line"])
-        end = min(len(file_lines), target["end_line"])
-        total_lines = max(0, end - start + 1)
+        raw_sym = symbol.strip()
+        grep_active = bool((grep or "").strip())
+        m_lines = re.match(r"^(\d+)\s*(?::|\.\.|-)\s*(\d+)$", raw_sym)
+        if raw_sym in ("*", "all") and grep_active:
+            start = 1
+            end = len(file_lines)
+            target_qname = rel
+            target_name = rel
+            target_kind = "file"
+        elif m_lines:
+            start = max(1, int(m_lines.group(1)))
+            req_end = max(start, int(m_lines.group(2)))
+            end = min(len(file_lines), req_end) if grep_active else min(len(file_lines), req_end, start + 199)
+            target_qname = f"L{start}-L{end}"
+            target_name = target_qname
+            target_kind = "lines"
+        else:
+            hint_line: int | None = None
+            m_at = re.match(r"^(.+?)@(\d+)$", raw_sym)
+            if m_at:
+                sym_query = m_at.group(1).strip()
+                hint_line = int(m_at.group(2))
+            else:
+                sym_query = raw_sym
+
+            rows = self.conn.execute(
+                "SELECT * FROM symbols WHERE file_path = ? AND (qualified_name = ? OR name = ?) ORDER BY start_line",
+                (rel, sym_query, sym_query),
+            ).fetchall()
+            if not rows:
+                rows = self.conn.execute(
+                    "SELECT * FROM symbols WHERE file_path = ? AND (qualified_name LIKE ? OR name LIKE ?) ORDER BY start_line",
+                    (rel, f"%{sym_query}%", f"%{sym_query}%"),
+                ).fetchall()
+            if not rows:
+                return {"error": f"Symbol '{symbol}' not found in {rel}. Run atlas_outline first."}
+            if len(rows) > 1 and hint_line is not None:
+                at_start = [r for r in rows if r["start_line"] == hint_line]
+                if at_start:
+                    rows = at_start
+                else:
+                    spanning = [r for r in rows if r["start_line"] <= hint_line <= r["end_line"]]
+                    if spanning:
+                        spanning.sort(key=lambda r: (r["end_line"] - r["start_line"], r["start_line"]))
+                        rows = [spanning[0]]
+            if len(rows) > 1:
+                exact = [r for r in rows if r["qualified_name"] == sym_query] if hint_line is None else []
+                if len(exact) == 1:
+                    rows = exact
+                else:
+                    return {
+                        "ambiguous": True,
+                        "matches": [
+                            {
+                                "qualified_name": r["qualified_name"],
+                                "kind": r["kind"],
+                                "start_line": r["start_line"],
+                                "lines": f"{r['start_line']}-{r['end_line']}",
+                                "signature": (r["signature"] or "")[:80],
+                            }
+                            for r in rows[:20]
+                        ],
+                    }
+
+            target = rows[0]
+            start = max(1, target["start_line"])
+            if target["kind"] in ("fn", "method", "ctor", "init", "struct", "class", "enum"):
+                start = expand_leading_attr_start(file_lines, start)
+            end = min(len(file_lines), target["end_line"])
+            target_qname = target["qualified_name"]
+            target_name = target["name"]
+            target_kind = target["kind"]
+
+        selected_lines: list[tuple[int | None, str]] = []
+        grep_q = (grep or "").strip()
+        if grep_q:
+            try:
+                g_re = re.compile(grep_q, re.IGNORECASE)
+                matches_ln = [ln for ln in range(start, end + 1) if g_re.search(file_lines[ln - 1])]
+            except re.error:
+                low_q = grep_q.lower()
+                matches_ln = [ln for ln in range(start, end + 1) if low_q in file_lines[ln - 1].lower()]
+            windows: list[tuple[int, int]] = []
+            for ln in matches_ln:
+                w0 = max(start, ln - 2)
+                w1 = min(end, ln + 2)
+                if windows and w0 <= windows[-1][1] + 1:
+                    windows[-1] = (windows[-1][0], max(windows[-1][1], w1))
+                else:
+                    windows.append((w0, w1))
+            for wi, (w0, w1) in enumerate(windows):
+                if wi > 0:
+                    selected_lines.append((None, "..."))
+                for ln in range(w0, w1 + 1):
+                    selected_lines.append((ln, f"{ln}: {file_lines[ln - 1]}"))
+        else:
+            for ln in range(start, end + 1):
+                selected_lines.append((ln, f"{ln}: {file_lines[ln - 1]}"))
+
+        total_lines = len(selected_lines)
         off = max(0, int(offset))
         ml = int(max_lines)
+        mb = int(max_bytes)
         slice_end = total_lines if ml <= 0 else min(total_lines, off + ml)
-        shown_start = start + min(off, total_lines)
-        shown_end = (start + slice_end - 1) if slice_end > off else (shown_start - 1)
-        snippet_lines = [f"{ln}: {file_lines[ln - 1]}" for ln in range(start + off, start + slice_end)]
-        truncated = slice_end < total_lines
-        next_offset = slice_end if truncated else None
+        emitted: list[tuple[int | None, str]] = []
+        used_bytes = 0
+        for idx_pos in range(off, slice_end):
+            item = selected_lines[idx_pos]
+            line_bytes = len(item[1].encode("utf-8")) + 1
+            if ml > 0 and mb > 0 and emitted and (used_bytes + line_bytes) > mb:
+                break
+            emitted.append(item)
+            used_bytes += line_bytes
+
+        real_lns = [ln for ln, _ in emitted if ln is not None]
+        shown_start = real_lns[0] if real_lns else (start + min(off, max(0, total_lines - 1)))
+        shown_end = real_lns[-1] if real_lns else (shown_start - 1)
+        actual_end_idx = off + len(emitted)
+        truncated = actual_end_idx < total_lines
+        next_offset = actual_end_idx if truncated else None
 
         result: dict[str, Any] = {
             "file": rel,
-            "symbol": target["qualified_name"],
-            "kind": target["kind"],
+            "symbol": target_qname,
+            "kind": target_kind,
             "start_line": start,
             "end_line": end,
             "total_lines": total_lines,
@@ -629,16 +727,17 @@ class AtlasIndex:
             "shown_end_line": shown_end,
             "truncated": truncated,
             "next_offset": next_offset,
-            "code": "\n".join(snippet_lines),
+            "code": "\n".join(txt for _, txt in emitted),
         }
 
         if include_invariants and off == 0:
-            invs = match_invariants(self.repo_root, [rel], symbol_name=target["qualified_name"], config=self.config)
+            sym_for_inv = None if target_kind == "lines" else target_qname
+            invs = match_invariants(self.repo_root, [rel], symbol_name=sym_for_inv, config=self.config)
             notes = [
                 dict(r)
                 for r in self.conn.execute(
                     "SELECT line, symbol, text FROM why_notes WHERE file_path = ? AND (symbol = ? OR symbol = ? OR (line BETWEEN ? AND ?))",
-                    (rel, target["qualified_name"], target["name"], max(1, start - 5), end),
+                    (rel, target_qname, target_name, max(1, start - 5), end),
                 ).fetchall()
             ]
             anchors = [
@@ -655,6 +754,86 @@ class AtlasIndex:
             result["why_notes"] = notes
             result["anchors"] = anchors
         return result
+
+    def find_refs(self, target: str, limit: int = 40) -> dict[str, Any]:
+        self.ensure_fresh()
+        t = target.strip()
+        short = t.split("::")[-1].split(".")[-1]
+        defs = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT s.file_path, f.subsystem, s.qualified_name, s.kind, s.start_line, s.end_line "
+                "FROM symbols s JOIN files f ON f.path = s.file_path "
+                "WHERE s.qualified_name = ? OR s.name = ? ORDER BY f.subsystem, s.file_path, s.start_line LIMIT ?",
+                (t, short, limit),
+            ).fetchall()
+        ]
+        calls = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT c.file_path, f.subsystem, c.caller, c.callee, c.line "
+                "FROM calls c JOIN files f ON f.path = c.file_path "
+                "WHERE c.callee = ? OR c.callee = ? ORDER BY f.subsystem, c.file_path, c.line LIMIT ?",
+                (t, short, limit),
+            ).fetchall()
+        ]
+        anchors = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT a.anchor_id, a.file_path, f.subsystem, a.line, a.symbol, a.value "
+                "FROM anchors a JOIN files f ON f.path = a.file_path "
+                "WHERE a.anchor_id = ? OR a.name = ? ORDER BY f.subsystem, a.file_path, a.line LIMIT ?",
+                (t, short, limit),
+            ).fetchall()
+        ]
+        literal_refs: list[dict[str, Any]] = []
+        if short and len(calls) < limit:
+            word_re = re.compile(rf"\b{re.escape(short)}\b")
+            call_seen = {(c["file_path"], c["line"]) for c in calls}
+            rows = self.conn.execute("SELECT path, subsystem FROM files ORDER BY path").fetchall()
+            for r in rows:
+                rel = r["path"]
+                abs_p = self.repo_root / rel
+                try:
+                    if not abs_p.is_file() or abs_p.stat().st_size > 500_000:
+                        continue
+                    txt = abs_p.read_text("utf-8", errors="replace")
+                except OSError:
+                    continue
+                if short not in txt:
+                    continue
+                for ln, line in enumerate(txt.splitlines(), start=1):
+                    if (rel, ln) in call_seen:
+                        continue
+                    stripped = line.strip()
+                    if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
+                        continue
+                    if word_re.search(line):
+                        sym_row = self.conn.execute(
+                            "SELECT qualified_name FROM symbols WHERE file_path = ? AND start_line <= ? AND end_line >= ? "
+                            "ORDER BY (end_line - start_line) ASC LIMIT 1",
+                            (rel, ln, ln),
+                        ).fetchone()
+                        literal_refs.append(
+                            {
+                                "file_path": rel,
+                                "subsystem": r["subsystem"],
+                                "line": ln,
+                                "symbol": sym_row["qualified_name"] if sym_row else "",
+                                "snippet": stripped[:120],
+                            }
+                        )
+                        if len(literal_refs) >= limit:
+                            break
+                if len(literal_refs) >= limit:
+                    break
+        return {
+            "target": t,
+            "definitions": defs,
+            "calls": calls,
+            "anchors": anchors,
+            "literal_refs": literal_refs,
+        }
 
     def blast_radius(self, target: str) -> dict[str, Any]:
         self.ensure_fresh()
